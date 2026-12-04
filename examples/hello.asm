@@ -1,3 +1,5 @@
+; Print a static Pascal string using print_pstr from strings.asm.
+
 section data
 message:
     pstr "Hello, world!"
