@@ -1,12 +1,63 @@
 from pathlib import Path
 from unittest import TestCase
 
-from machina.translator import translate
+from machina.translator import translate, translate_modules
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 class TranslatorTests(TestCase):
+    def test_links_hello_and_strings_in_either_order(self) -> None:
+        hello = ("hello.asm", (EXAMPLES / "hello.asm").read_text(encoding="utf-8"))
+        strings = ("strings.asm", (EXAMPLES / "strings.asm").read_text(encoding="utf-8"))
+        image, listing = translate_modules([hello, strings])
+        self.assertEqual(image[:5], bytes.fromhex("0E000000 0D"))
+        self.assertEqual(image[25:30], bytes.fromhex("5C 01000000"))
+        self.assertIn("0000001B - 06 01 E0 00", listing)
+
+        image, _ = translate_modules([strings, hello])
+        entry = int.from_bytes(image[:4], "little")
+        call_address = entry + 7
+        displacement = int.from_bytes(
+            image[5 + call_address : 9 + call_address], "little", signed=True
+        )
+        self.assertEqual(call_address + 5 + displacement, 0)
+
+    def test_module_origin_and_external_addresses(self) -> None:
+        main = """
+section text
+_start:
+    MOV R0, [value]
+    HALT
+section data
+    dword value + 1
+extern value
+"""
+        library = """
+section data
+value:
+    byte 42
+    .org 3
+global value
+"""
+        image, listing = translate_modules([("main.asm", main), ("lib.asm", library)])
+        self.assertEqual(image, bytes.fromhex("00000000 06 00 40 0F000000 FC 10000000 000000 2A"))
+        self.assertIn("0000000F - 2A", listing)
+
+    def test_linking_errors(self) -> None:
+        main = "section text\n_start:\n"
+        library = "section text\nglobal work\nwork:\nRET"
+        cases = (
+            (main + "extern missing\nCALL missing", "unresolved extern missing"),
+            (main + "CALL work", "undefined label work"),
+            (main + "extern work\nwork:\nHALT", "extern work conflicts"),
+            (main + "global work\nwork:\nHALT", "duplicate global label work"),
+            (main + "extern private\nCALL private", "unresolved extern private"),
+        )
+        for source, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                translate_modules([("main.asm", source), ("lib.asm", library + "\nprivate:\nRET")])
+
     def test_cat_matches_manual_translation(self) -> None:
         image, listing = translate((EXAMPLES / "cat.asm").read_text(encoding="utf-8"))
         self.assertEqual(image, (EXAMPLES / "cat.bin").read_bytes())
@@ -118,6 +169,11 @@ section data
             translate("section text\n.org 0\n_start:\nHALT\n.org 16")
         with self.assertRaisesRegex(ValueError, "overlaps"):
             translate("section data\ndword 42\nsection text\n.org 3\n_start:\nHALT")
+        with self.assertRaisesRegex(ValueError, "demo.asm:4: undefined constant base"):
+            translate(
+                "section text\n_start:\nHALT\n.org base\nequ base, 16",
+                "demo.asm",
+            )
 
     def test_invalid_data(self) -> None:
         for body in ("byte 256", "word -32769", "space -1", ".org -1", "HALT", "_start:"):

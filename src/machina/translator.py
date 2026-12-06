@@ -1,4 +1,6 @@
 import argparse
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 from machina.isa import BRANCHES, NO_OPERANDS, PORTS, Instruction, Mode, Opcode, Operand, field
@@ -107,71 +109,92 @@ def encode_data(
     return bytes(data)
 
 
-def section_origins(statements: list[Statement], filename: str) -> dict[int, tuple[int, int]]:
-    origins: dict[int, tuple[int, int]] = {}
-    constants: dict[str, int] = {}
-    section_line = 0
-    for stmt in statements:
-        if stmt.kind != "directive":
-            continue
-        try:
-            if stmt.name == "SECTION":
-                section_line = stmt.line
-            elif stmt.name == "EQU":
-                constants[str(stmt.arguments[0])], _ = evaluate(stmt.arguments[1], constants)
-            elif stmt.name == ".ORG":
-                if not section_line:
-                    raise ValueError(".org outside a section")
-                if section_line in origins:
-                    raise ValueError(".org is allowed only once per section")
-                target, _ = evaluate(stmt.arguments[0], constants)
-                if not 0 <= target < 2**32:
-                    raise ValueError(".org address exceeds 32-bit range")
-                origins[section_line] = target, stmt.line
-        except ValueError as error:
-            raise ValueError(f"{filename}:{stmt.line}: {error}") from error
-    return origins
+@dataclass
+class Module:
+    filename: str
+    lines: list[str]
+    constants: dict[str, int]
+    labels: dict[str, int]
+    exports: dict[str, int]
+    imports: dict[str, int]
+    entries: list[tuple[int, Statement, int]]
+    size: int
 
 
-def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
+def assemble_module(source: str, filename: str) -> Module:
     constants: dict[str, int] = {}
     labels: dict[str, int] = {}
     exports: dict[str, int] = {}
     statements = parse(source, filename)
-    origins = section_origins(statements, filename)
+    imports = {
+        str(name): stmt.line
+        for stmt in statements
+        if stmt.kind == "directive" and stmt.name == "EXTERN"
+        for name in stmt.arguments
+    }
     placeholders = {stmt.name: 0 for stmt in statements if stmt.kind == "label"}
+    placeholders.update(dict.fromkeys(imports, 0))
     entries: list[tuple[int, Statement, int]] = []
-    address = 0
+    section_entries: list[tuple[int, Statement, int]] = []
+    section_labels: dict[str, tuple[int, int]] = {}
+    section_size = 0
+    module_size = 0
     section = ""
+    section_line = 0
+    origin: tuple[int, int] | None = None
+
+    def place_section() -> None:
+        nonlocal module_size
+        start, line = origin if origin is not None else (module_size, section_line)
+        if start < module_size:
+            raise ValueError(f"{filename}:{line}: .org overlaps previously placed bytes")
+        if start + section_size > 2**32:
+            raise ValueError(f"{filename}:{line}: image exceeds 32-bit address space")
+        for name, (offset, label_line) in section_labels.items():
+            if start + offset >= 2**32:
+                raise ValueError(f"{filename}:{label_line}: label exceeds 32-bit address space")
+            labels[name] = start + offset
+        entries.extend((start + offset, stmt, length) for offset, stmt, length in section_entries)
+        module_size = start + section_size
+
     for stmt in statements:
+        if stmt.kind == "directive" and stmt.name == "SECTION":
+            place_section()
+            section = str(stmt.arguments[0])
+            section_line = stmt.line
+            section_size = 0
+            section_entries.clear()
+            section_labels.clear()
+            origin = None
+            continue
         try:
             if stmt.kind == "label" or (stmt.kind == "directive" and stmt.name == "EQU"):
                 name = stmt.name if stmt.kind == "label" else str(stmt.arguments[0])
-                if name in labels or name in constants:
+                if name in labels or name in section_labels or name in constants:
                     raise ValueError(f"duplicate symbol {name}")
                 if stmt.kind == "label":
                     if not section:
                         raise ValueError("label outside a section")
                     if name == "_start" and section != "text":
                         raise ValueError("_start must be in section text")
-                    if address >= 2**32:
-                        raise ValueError("label exceeds 32-bit address space")
-                    labels[name] = address
+                    section_labels[name] = section_size, stmt.line
                 else:
                     constants[name], _ = evaluate(stmt.arguments[1], constants)
                 continue
             if stmt.kind == "directive" and stmt.name == "GLOBAL":
                 exports.update((str(name), stmt.line) for name in stmt.arguments)
                 continue
-            if stmt.kind == "directive" and stmt.name == "SECTION":
-                section = str(stmt.arguments[0])
-                if stmt.line in origins:
-                    target, line = origins[stmt.line]
-                    if target < address:
-                        raise ValueError(f".org on line {line} overlaps previously placed bytes")
-                    address = target
+            if stmt.kind == "directive" and stmt.name == "EXTERN":
                 continue
             if stmt.kind == "directive" and stmt.name == ".ORG":
+                if not section:
+                    raise ValueError(".org outside a section")
+                if origin is not None:
+                    raise ValueError(".org is allowed only once per section")
+                target, _ = evaluate(stmt.arguments[0], constants)
+                if not 0 <= target < 2**32:
+                    raise ValueError(".org address exceeds 32-bit range")
+                origin = target, stmt.line
                 continue
             if stmt.kind == "instruction" and section == "text":
                 length = len(instruction(stmt, constants, placeholders).encode())
@@ -183,51 +206,102 @@ def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
                 length = len(encode_data(stmt, constants, placeholders, sizing=True))
             else:
                 raise ValueError(f"unsupported statement here: {stmt.name}")
-            if address + length > 2**32:
-                raise ValueError("image exceeds 32-bit address space")
             if length:
-                entries.append((address, stmt, length))
-                address += length
+                section_entries.append((section_size, stmt, length))
+                section_size += length
         except ValueError as error:
             raise ValueError(f"{filename}:{stmt.line}: {error}") from error
 
+    place_section()
     for name, line in exports.items():
         if name not in labels:
             raise ValueError(f"{filename}:{line}: undefined global label {name}")
-    if "_start" not in labels:
-        raise ValueError(f"{filename}: missing entry label _start")
-    image = bytearray(labels["_start"].to_bytes(4, "little"))
-    listing = []
-    lines = source.split("\n")
-    for address, stmt, length in entries:
+    for name, line in imports.items():
+        if name in labels or name in constants:
+            raise ValueError(f"{filename}:{line}: extern {name} conflicts with a local symbol")
+    return Module(
+        filename, source.split("\n"), constants, labels, exports, imports, entries, module_size
+    )
+
+
+def emit_module(
+    module: Module, base: int, labels: dict[str, int], image: bytearray, listing: list[str]
+) -> None:
+    for offset, stmt, length in module.entries:
+        address = base + offset
         try:
             if stmt.kind == "instruction":
-                data = instruction(stmt, constants, labels, address + length).encode()
+                data = instruction(stmt, module.constants, labels, address + length).encode()
             elif stmt.name == "SPACE":
                 data = bytes(length)
             else:
-                data = encode_data(stmt, constants, labels)
+                data = encode_data(stmt, module.constants, labels)
         except ValueError as error:
-            raise ValueError(f"{filename}:{stmt.line}: {error}") from error
+            raise ValueError(f"{module.filename}:{stmt.line}: {error}") from error
         image.extend(bytes(address + 4 - len(image)))
         image.extend(data)
         listing.append(
-            f"{address:08X} - {data.hex(' ').upper():<17} - {lines[stmt.line - 1].strip()}\n"
+            f"{address:08X} - {data.hex(' ').upper():<17} - {module.lines[stmt.line - 1].strip()}\n"
         )
+
+
+def translate_modules(sources: Iterable[tuple[str, str]]) -> tuple[bytes, str]:
+    placed: list[tuple[int, Module]] = []
+    exports: dict[str, int] = {}
+    entry: int | None = None
+    base = 0
+    for filename, source in sources:
+        module = assemble_module(source, filename)
+        if base + module.size > 2**32 or any(
+            base + label >= 2**32 for label in module.labels.values()
+        ):
+            raise ValueError(f"{filename}: image exceeds 32-bit address space")
+        for name, line in module.exports.items():
+            if name in exports:
+                raise ValueError(f"{filename}:{line}: duplicate global label {name}")
+            exports[name] = base + module.labels[name]
+        if "_start" in module.labels:
+            if entry is not None:
+                raise ValueError(f"{filename}: multiple definitions of entry label _start")
+            entry = base + module.labels["_start"]
+        placed.append((base, module))
+        base += module.size
+
+    if entry is None:
+        filenames = ", ".join(module.filename for _, module in placed)
+        raise ValueError(f"{filenames or '<input>'}: missing entry label _start")
+    image = bytearray(entry.to_bytes(4, "little"))
+    listing: list[str] = []
+    for base, module in placed:
+        labels = {name: base + offset for name, offset in module.labels.items()}
+        for name, line in module.imports.items():
+            if name not in exports:
+                raise ValueError(f"{module.filename}:{line}: unresolved extern {name}")
+            labels[name] = exports[name]
+        emit_module(module, base, labels, image, listing)
     return bytes(image), "".join(listing)
 
 
+def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
+    return translate_modules([(filename, source)])
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Assemble a Machina module")
-    parser.add_argument("source", type=Path)
+    parser = argparse.ArgumentParser(description="Assemble and link Machina modules")
+    parser.add_argument("sources", nargs="+", type=Path)
     parser.add_argument("-o", "--output", required=True, type=Path)
     parser.add_argument("--listing", type=Path)
     args = parser.parse_args()
     listing_path = args.listing or args.output.with_suffix(".lst")
     try:
-        if len({path.resolve() for path in (args.source, args.output, listing_path)}) != 3:
+        output = args.output.resolve()
+        listing_file = listing_path.resolve()
+        sources = {path.resolve() for path in args.sources}
+        if output == listing_file or output in sources or listing_file in sources:
             raise ValueError("source, binary and listing must have different paths")
-        image, listing = translate(args.source.read_text(encoding="utf-8"), str(args.source))
+        image, listing = translate_modules(
+            (str(path), path.read_text(encoding="utf-8")) for path in args.sources
+        )
         for path in (args.output, listing_path):
             path.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(image)
