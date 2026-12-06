@@ -7,6 +7,45 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 class TranslatorTests(TestCase):
+    def test_conditional_assembly(self) -> None:
+        source = """
+equ enabled, -1
+section text
+_start:
+    if enabled
+        if 0
+            .org missing
+            extern unresolved
+        else
+            equ origin, 4
+            JMP done
+        endif
+    else
+        if undefined
+            HALT
+        endif
+        equ origin, 99
+    endif
+done:
+    HALT
+    .org origin
+"""
+        image, listing = translate(source)
+        self.assertEqual(image, bytes.fromhex("04000000 00000000 40 00000000 FC"))
+        self.assertEqual(
+            [line.split(" - ")[-1] for line in listing.splitlines()], ["JMP done", "HALT"]
+        )
+
+    def test_conditional_symbols_and_errors(self) -> None:
+        prefix = "section text\n_start:\n"
+        for body, message in (
+            ("if later\nHALT\nendif\nequ later, 1", "3: undefined constant later"),
+            ("if _start\nHALT\nendif", "3: undefined constant _start"),
+            ("if 0\nhidden:\nendif\nJMP hidden", "6: undefined label hidden"),
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, f"demo.asm:{message}"):
+                translate(prefix + body, "demo.asm")
+
     def test_links_hello_and_strings_in_either_order(self) -> None:
         hello = ("hello.asm", (EXAMPLES / "hello.asm").read_text(encoding="utf-8"))
         strings = ("strings.asm", (EXAMPLES / "strings.asm").read_text(encoding="utf-8"))

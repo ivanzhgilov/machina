@@ -121,11 +121,37 @@ class Module:
     size: int
 
 
+def select_statements(
+    statements: list[Statement], filename: str
+) -> tuple[list[Statement], dict[str, int]]:
+    selected: list[Statement] = []
+    constants: dict[str, int] = {}
+    active = [True]
+    for stmt in statements:
+        try:
+            if stmt.name == "IF":
+                active.append(active[-1] and bool(evaluate(stmt.arguments[0], constants)[0]))
+            elif stmt.name == "ELSE":
+                active[-1] = active[-2] and not active[-1]
+            elif stmt.name == "ENDIF":
+                active.pop()
+            elif active[-1]:
+                if stmt.name == "EQU":
+                    name = str(stmt.arguments[0])
+                    if name in constants:
+                        raise ValueError(f"duplicate symbol {name}")
+                    constants[name], _ = evaluate(stmt.arguments[1], constants)
+                selected.append(stmt)
+        except ValueError as error:
+            raise ValueError(f"{filename}:{stmt.line}: {error}") from error
+    return selected, constants
+
+
 def assemble_module(source: str, filename: str) -> Module:
     constants: dict[str, int] = {}
     labels: dict[str, int] = {}
     exports: dict[str, int] = {}
-    statements = parse(source, filename)
+    statements, constant_values = select_statements(parse(source, filename), filename)
     imports = {
         str(name): stmt.line
         for stmt in statements
@@ -179,7 +205,7 @@ def assemble_module(source: str, filename: str) -> Module:
                         raise ValueError("_start must be in section text")
                     section_labels[name] = section_size, stmt.line
                 else:
-                    constants[name], _ = evaluate(stmt.arguments[1], constants)
+                    constants[name] = constant_values[name]
                 continue
             if stmt.kind == "directive" and stmt.name == "GLOBAL":
                 exports.update((str(name), stmt.line) for name in stmt.arguments)
