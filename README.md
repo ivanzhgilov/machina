@@ -21,6 +21,29 @@
 
 Исходный код хранится в файлах `.asm` в кодировке UTF-8. Пример программы — [cat.asm](examples/cat.asm).
 
+<!-- include: examples/cat.asm -->
+
+```asm
+; Copy input tokens until NUL. The terminator is consumed without output.
+
+equ PORT_INPUT, 0
+equ PORT_OUTPUT, 1
+
+section text
+global _start
+
+_start:
+    IN PORT_INPUT, R0
+    CMP R0, 0
+    BEQ done
+    OUT PORT_OUTPUT, R0
+    JMP _start
+done:
+    HALT
+```
+
+<!-- end: examples/cat.asm -->
+
 ### Синтаксис
 
 Каждая инструкция, директива или метка занимает одну строку. Метка заканчивается двоеточием,
@@ -31,10 +54,73 @@
 
 [Полная грамматика языка (EBNF)](docs/grammar.ebnf). В грамматике `::=` задаёт правило, `[ … ]` обозначает необязательную часть, `{ … }` — повторение, `|` — выбор. Кавычки выделяют буквальные символы, круглые скобки группируют элементы.
 
+<details>
+<summary>Показать грамматику EBNF</summary>
+
+<!-- include: docs/grammar.ebnf -->
+
+```ebnf
+program     ::= { macro_def | item }
+item        ::= conditional | [ label | instruction | directive | macro_call ] eol
+label       ::= identifier ":"
+eol         ::= [ comment ] newline
+comment     ::= ";" { <любой символ, кроме CR и LF> }
+newline     ::= <LF или CRLF, в том числе подразумеваемый в конце последней строки>
+
+directive   ::= "section" ( "text" | "data" )
+              | ( ".org" | "space" ) expression
+              | ( "global" | "extern" ) names
+              | "equ" identifier "," expression
+              | ( "byte" | "word" | "dword" ) expression { "," expression }
+              | "pstr" string
+names       ::= identifier { "," identifier }
+conditional ::= "if" expression eol { item } [ "else" eol { item } ] "endif" eol
+macro_def   ::= "macro" identifier [ names ] eol { template eol } "endm" eol
+template    ::= { parameter | <лексема тела макроса, кроме macro, endm и комментария> }
+parameter   ::= backslash identifier
+macro_call  ::= identifier [ argument { "," argument } ]
+argument    ::= operand | string
+
+instruction ::= ( "HALT" | "RET" )
+              | ( "JMP" | "BEQ" | "BNE" | "BLT" | "BLE" | "BGT" | "BGE"
+                | "BCC" | "BCS" | "BMI" | "BPL" | "BVC" | "BVS" | "CALL" ) expression
+              | "IN" expression "," ( gpr | memory )
+              | "OUT" expression "," ( gpr | memory | expression )
+              | "POLY" ( gpr | memory ) "," poly_source "," poly_source { "," poly_source }
+              | ( "MOV" | "CMP" | "ADD" | "ADC" | "SUB" | "MUL" | "DIV" | "REM" ) operand "," operand
+poly_source ::= gpr | memory | expression
+operand     ::= register | expression | memory
+register    ::= gpr | subregister
+subregister ::= <единая лексема R[0-7]W или R[0-7]L>
+gpr         ::= "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7"
+              | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "RBP" | "RSP"
+memory      ::= [ "BYTE" | "WORD" | "DWORD" ] address
+address     ::= "[" expression "]" | "[" gpr "]" [ "+" ]
+              | "[" gpr ( "+" | "-" ) expression "]" | "-" "[" gpr "]"
+expression  ::= product { ( "+" | "-" ) product }
+product     ::= unary { "*" unary }
+unary       ::= ( "+" | "-" ) unary | integer | character | identifier | "(" expression ")"
+
+identifier  ::= ( letter | "_" ) { letter | digit | "_" }
+integer     ::= digit { digit } | ( "0x" | "0X" ) hex { hex } | ( "0b" | "0B" ) bit { bit }
+character   ::= "'" ( <печатный ASCII, кроме апострофа и обратной косой черты> | escape ) "'"
+string      ::= '"' { <печатный ASCII, кроме двойной кавычки и обратной косой черты> | escape } '"'
+escape      ::= backslash ( "n" | "r" | "t" | "0" | backslash | "'" | '"' | "x" hex hex )
+backslash   ::= <символ U+005C>
+letter      ::= <A–Z или a–z>
+digit       ::= <0–9>
+hex         ::= digit | <A–F или a–f>
+bit         ::= "0" | "1"
+```
+
+<!-- end: docs/grammar.ebnf -->
+
+</details>
+
 | Директива | Семантика |
 |---|---|
 | `section text`, `section data` | Выбрать секцию инструкций или статических данных. |
-| `.org offset` | Продвинуть позицию до заданного смещения от начала текущей секции в исходном модуле. Смещение вычисляется из абсолютного выражения. |
+| `.org offset` | Задать адрес начала всей секции относительно нуля загружаемого образа. Допускается один раз в любом месте секции. |
 | `byte a, …`, `word a, …`, `dword a, …` | Разместить значения последовательно, по 1, 2 или 4 байта соответственно. |
 | `space n`, `pstr "…"` | Зарезервировать `n` байтов или разместить строку с байтом длины. |
 | `equ имя, выражение` | Объявить целочисленную константу текущего файла. |
@@ -321,7 +407,7 @@ POLY использует размер 10. За первым байтом иду
 
 ## Транслятор
 
-[Одномодульный транслятор](src/machina/translator.py) поддерживает все команды и режимы адресации в секции `text`, метки, `equ` и `global`. Для непосредственного операнда с меткой транслятор резервирует полную ширину операции, чтобы длина инструкции была известна до вычисления адресов.
+[Одномодульный транслятор](src/machina/translator.py) размещает секции в порядке записи. Каждая директива `section` начинает новую секцию, даже если её тип совпадает с предыдущим. Без `.org` секция начинается по текущему адресу образа.
 
 Из корня проекта после установки пакета (`python -m pip install -e .`):
 
@@ -329,7 +415,7 @@ POLY использует размер 10. За первым байтом иду
 python -m machina.translator examples/cat.asm -o build/cat.bin --listing build/cat.lst
 ```
 
-На первом проходе транслятор вычисляет константы и определяет адреса меток по длинам инструкций. На втором вычисляет смещения переходов от конца инструкции и формирует бинарник (`-o`) и листинг (`--listing`). Первые четыре байта бинарника содержат адрес `_start` в little-endian. Остальные байты загружаются с адреса 0.
+На первом проходе транслятор вычисляет константы и определяет адреса меток по размерам команд и данных. Непосредственный операнд с меткой занимает полную ширину операции. На втором проходе транслятор подставляет адреса и смещения переходов от конца инструкции, формирует бинарник (`-o`) и листинг (`--listing`). Первые четыре байта бинарника содержат адрес метки `_start` из секции `text` в little-endian. Остальные байты загружаются с адреса 0.
 
 ## Модель процессора
 
