@@ -1,8 +1,8 @@
 import argparse
 from pathlib import Path
 
-from machina.isa import BRANCHES, NO_OPERANDS, PORTS, Instruction, Mode, Opcode, Operand
-from machina.parser import Argument, Memory, Operation, Register, Statement, parse
+from machina.isa import BRANCHES, NO_OPERANDS, PORTS, Instruction, Mode, Opcode, Operand, field
+from machina.parser import SIZES, Argument, Memory, Operation, Register, Statement, parse
 
 
 def evaluate(
@@ -89,15 +89,60 @@ def instruction(
     return Instruction(opcode, operands, width)
 
 
+def encode_data(
+    stmt: Statement, constants: dict[str, int], labels: dict[str, int], sizing: bool = False
+) -> bytes:
+    if stmt.name == "PSTR":
+        payload = stmt.arguments[0]
+        if not isinstance(payload, bytes):
+            raise ValueError("expected string literal")
+        return bytes([len(payload)]) + payload
+    width = SIZES[stmt.name]
+    data = bytearray()
+    for arg in stmt.arguments:
+        value, is_address = evaluate(arg, constants, labels)
+        if sizing and is_address:
+            value = 0
+        data.extend(field(value, width, signed=value < 0))
+    return bytes(data)
+
+
+def section_origins(statements: list[Statement], filename: str) -> dict[int, tuple[int, int]]:
+    origins: dict[int, tuple[int, int]] = {}
+    constants: dict[str, int] = {}
+    section_line = 0
+    for stmt in statements:
+        if stmt.kind != "directive":
+            continue
+        try:
+            if stmt.name == "SECTION":
+                section_line = stmt.line
+            elif stmt.name == "EQU":
+                constants[str(stmt.arguments[0])], _ = evaluate(stmt.arguments[1], constants)
+            elif stmt.name == ".ORG":
+                if not section_line:
+                    raise ValueError(".org outside a section")
+                if section_line in origins:
+                    raise ValueError(".org is allowed only once per section")
+                target, _ = evaluate(stmt.arguments[0], constants)
+                if not 0 <= target < 2**32:
+                    raise ValueError(".org address exceeds 32-bit range")
+                origins[section_line] = target, stmt.line
+        except ValueError as error:
+            raise ValueError(f"{filename}:{stmt.line}: {error}") from error
+    return origins
+
+
 def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
     constants: dict[str, int] = {}
     labels: dict[str, int] = {}
     exports: dict[str, int] = {}
     statements = parse(source, filename)
+    origins = section_origins(statements, filename)
     placeholders = {stmt.name: 0 for stmt in statements if stmt.kind == "label"}
-    commands: list[tuple[int, Statement, int]] = []
+    entries: list[tuple[int, Statement, int]] = []
     address = 0
-    in_text = False
+    section = ""
     for stmt in statements:
         try:
             if stmt.kind == "label" or (stmt.kind == "directive" and stmt.name == "EQU"):
@@ -105,23 +150,44 @@ def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
                 if name in labels or name in constants:
                     raise ValueError(f"duplicate symbol {name}")
                 if stmt.kind == "label":
-                    if not in_text:
-                        raise ValueError("label outside section text")
+                    if not section:
+                        raise ValueError("label outside a section")
+                    if name == "_start" and section != "text":
+                        raise ValueError("_start must be in section text")
+                    if address >= 2**32:
+                        raise ValueError("label exceeds 32-bit address space")
                     labels[name] = address
                 else:
                     constants[name], _ = evaluate(stmt.arguments[1], constants)
-            elif stmt.kind == "directive" and stmt.name == "GLOBAL":
+                continue
+            if stmt.kind == "directive" and stmt.name == "GLOBAL":
                 exports.update((str(name), stmt.line) for name in stmt.arguments)
-            elif (
-                stmt.kind == "directive" and stmt.name == "SECTION" and stmt.arguments == ("text",)
-            ):
-                in_text = True
-            elif stmt.kind == "instruction" and in_text:
+                continue
+            if stmt.kind == "directive" and stmt.name == "SECTION":
+                section = str(stmt.arguments[0])
+                if stmt.line in origins:
+                    target, line = origins[stmt.line]
+                    if target < address:
+                        raise ValueError(f".org on line {line} overlaps previously placed bytes")
+                    address = target
+                continue
+            if stmt.kind == "directive" and stmt.name == ".ORG":
+                continue
+            if stmt.kind == "instruction" and section == "text":
                 length = len(instruction(stmt, constants, placeholders).encode())
-                commands.append((address, stmt, length))
-                address += length
+            elif stmt.kind == "directive" and section == "data" and stmt.name == "SPACE":
+                length, _ = evaluate(stmt.arguments[0], constants)
+                if length < 0:
+                    raise ValueError("negative space size")
+            elif section == "data" and (stmt.name in SIZES or stmt.name == "PSTR"):
+                length = len(encode_data(stmt, constants, placeholders, sizing=True))
             else:
                 raise ValueError(f"unsupported statement here: {stmt.name}")
+            if address + length > 2**32:
+                raise ValueError("image exceeds 32-bit address space")
+            if length:
+                entries.append((address, stmt, length))
+                address += length
         except ValueError as error:
             raise ValueError(f"{filename}:{stmt.line}: {error}") from error
 
@@ -133,11 +199,17 @@ def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
     image = bytearray(labels["_start"].to_bytes(4, "little"))
     listing = []
     lines = source.split("\n")
-    for address, stmt, length in commands:
+    for address, stmt, length in entries:
         try:
-            data = instruction(stmt, constants, labels, address + length).encode()
+            if stmt.kind == "instruction":
+                data = instruction(stmt, constants, labels, address + length).encode()
+            elif stmt.name == "SPACE":
+                data = bytes(length)
+            else:
+                data = encode_data(stmt, constants, labels)
         except ValueError as error:
             raise ValueError(f"{filename}:{stmt.line}: {error}") from error
+        image.extend(bytes(address + 4 - len(image)))
         image.extend(data)
         listing.append(
             f"{address:08X} - {data.hex(' ').upper():<17} - {lines[stmt.line - 1].strip()}\n"
@@ -146,7 +218,7 @@ def translate(source: str, filename: str = "<input>") -> tuple[bytes, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Assemble a Machina text module")
+    parser = argparse.ArgumentParser(description="Assemble a Machina module")
     parser.add_argument("source", type=Path)
     parser.add_argument("-o", "--output", required=True, type=Path)
     parser.add_argument("--listing", type=Path)
