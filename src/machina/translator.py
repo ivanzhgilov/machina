@@ -1,6 +1,6 @@
 import argparse
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from machina.isa import BRANCHES, NO_OPERANDS, PORTS, Instruction, Mode, Opcode, Operand, field
@@ -121,29 +121,90 @@ class Module:
     size: int
 
 
+def expand_macro(
+    call: Statement, parameters: tuple[str, ...], body: list[Statement]
+) -> list[Statement]:
+    if len(call.arguments) != len(parameters):
+        raise ValueError(
+            f"{call.name} expects {len(parameters)} arguments, got {len(call.arguments)}"
+        )
+    arguments: list[list[str]] = [[] for _ in parameters]
+    index = 0
+    for token in call.tokens[1:]:
+        if token == ",":
+            index += 1
+        else:
+            arguments[index].append(token)
+    values = dict(zip(parameters, arguments, strict=True))
+    lines: list[list[str]] = []
+    for template in body:
+        tokens = iter(template.arguments)
+        line: list[str] = []
+        for part in tokens:
+            if part == "\\":
+                name = str(next(tokens))
+                if name not in values:
+                    raise ValueError(f"unknown parameter {name} in macro {call.name}")
+                line.extend(values[name])
+            else:
+                line.append(str(part))
+        lines.append(line)
+    expanded = parse("\n".join(" ".join(line) for line in lines), f"macro {call.name}")
+    return [replace(stmt, line=call.line, tokens=tuple(lines[stmt.line - 1])) for stmt in expanded]
+
+
 def select_statements(
     statements: list[Statement], filename: str
 ) -> tuple[list[Statement], dict[str, int]]:
     selected: list[Statement] = []
     constants: dict[str, int] = {}
-    active = [True]
-    for stmt in statements:
-        try:
-            if stmt.name == "IF":
-                active.append(active[-1] and bool(evaluate(stmt.arguments[0], constants)[0]))
-            elif stmt.name == "ELSE":
-                active[-1] = active[-2] and not active[-1]
-            elif stmt.name == "ENDIF":
-                active.pop()
-            elif active[-1]:
-                if stmt.name == "EQU":
-                    name = str(stmt.arguments[0])
-                    if name in constants:
-                        raise ValueError(f"duplicate symbol {name}")
-                    constants[name], _ = evaluate(stmt.arguments[1], constants)
-                selected.append(stmt)
-        except ValueError as error:
-            raise ValueError(f"{filename}:{stmt.line}: {error}") from error
+    macros: dict[str, tuple[tuple[str, ...], list[Statement]]] = {}
+
+    def select(block: list[Statement], calls: tuple[str, ...] = ()) -> None:
+        active = [True]
+        pending = iter(block)
+        for stmt in pending:
+            try:
+                if stmt.name == "IF":
+                    active.append(active[-1] and bool(evaluate(stmt.arguments[0], constants)[0]))
+                elif stmt.name == "ELSE":
+                    active[-1] = active[-2] and not active[-1]
+                elif stmt.name == "ENDIF":
+                    active.pop()
+                elif stmt.name == "MACRO":
+                    name, *parameters = (str(arg) for arg in stmt.arguments)
+                    if name in macros:
+                        raise ValueError(f"duplicate macro {name}")
+                    if len(set(parameters)) != len(parameters):
+                        raise ValueError(f"duplicate parameter in macro {name}")
+                    body = []
+                    for template in pending:
+                        if template.name == "ENDM":
+                            break
+                        body.append(template)
+                    macros[name] = tuple(parameters), body
+                elif not active[-1]:
+                    continue
+                elif stmt.kind == "macro_call":
+                    if stmt.name in calls:
+                        raise ValueError(f"recursive macro {stmt.name}")
+                    if stmt.name not in macros:
+                        raise ValueError(f"undefined macro {stmt.name}")
+                    macro_parameters, body = macros[stmt.name]
+                    expanded = expand_macro(stmt, macro_parameters, body)
+                else:
+                    if stmt.name == "EQU":
+                        name = str(stmt.arguments[0])
+                        if name in constants:
+                            raise ValueError(f"duplicate symbol {name}")
+                        constants[name], _ = evaluate(stmt.arguments[1], constants)
+                    selected.append(stmt)
+            except ValueError as error:
+                raise ValueError(f"{filename}:{stmt.line}: {error}") from error
+            if active[-1] and stmt.kind == "macro_call":
+                select(expanded, (*calls, stmt.name))
+
+    select(statements)
     return selected, constants
 
 
@@ -266,9 +327,8 @@ def emit_module(
             raise ValueError(f"{module.filename}:{stmt.line}: {error}") from error
         image.extend(bytes(address + 4 - len(image)))
         image.extend(data)
-        listing.append(
-            f"{address:08X} - {data.hex(' ').upper():<17} - {module.lines[stmt.line - 1].strip()}\n"
-        )
+        source = " ".join(stmt.tokens) if stmt.tokens else module.lines[stmt.line - 1].strip()
+        listing.append(f"{address:08X} - {data.hex(' ').upper():<17} - {source}\n")
 
 
 def translate_modules(sources: Iterable[tuple[str, str]]) -> tuple[bytes, str]:

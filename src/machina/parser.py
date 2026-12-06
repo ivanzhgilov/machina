@@ -61,6 +61,7 @@ class Statement:
     kind: str
     name: str
     arguments: tuple[Argument, ...] = ()
+    tokens: tuple[str, ...] = ()
 
 
 def identifier(token: str) -> str:
@@ -213,7 +214,8 @@ class Line:
                 args.append(self.argument())
                 while self.accept(","):
                     args.append(self.argument())
-        return Statement(number, kind, name, tuple(args))
+        tokens = tuple(self.tokens) if kind == "macro_call" else ()
+        return Statement(number, kind, name, tuple(args), tokens)
 
 
 def check_operands(name: str, args: list[Argument]) -> None:

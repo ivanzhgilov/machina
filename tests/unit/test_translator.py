@@ -7,6 +7,61 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 class TranslatorTests(TestCase):
+    def test_expands_macros_before_placing_labels(self) -> None:
+        source = r"""
+macro Print value
+    OUT 1, \value
+endm
+macro Choose condition, value
+    if \condition
+        Print \value
+    else
+        Missing
+    endif
+endm
+section text
+_start:
+    JMP done
+    Choose 2 - 1, 'A'
+    Choose 1, [RSP + 3]
+done:
+    HALT
+"""
+        image, listing = translate(source)
+        self.assertEqual(image, bytes.fromhex("00000000 40 08000000 86 01 E0 41 86 01 8F 03 FC"))
+        self.assertIn("OUT 1 , 'A'", listing)
+        self.assertIn("OUT 1 , [ RSP + 3 ]", listing)
+
+    def test_macro_string_and_no_arguments(self) -> None:
+        source = r"""
+macro EmitText value
+    pstr \value
+endm
+macro Stop
+    HALT
+endm
+section data
+    EmitText "a,b; c"
+section text
+_start:
+    Stop
+"""
+        image, _ = translate(source)
+        self.assertEqual(image, b"\x07\0\0\0\x06a,b; c\xfc")
+
+    def test_macro_errors(self) -> None:
+        start = "section text\n_start:\n"
+        for source, message in (
+            (start + "Later\nmacro Later\nHALT\nendm", "undefined macro Later"),
+            ("macro Put x\nOUT 1, \\x\nendm\n" + start + "Put", "Put expects 1 arguments"),
+            ("macro A\nB\nendm\nmacro B\nA\nendm\n" + start + "A", "recursive macro A"),
+            ("macro A x, x\nendm\n" + start + "HALT", "duplicate parameter"),
+            ("macro A\nOUT 1, \\unknown\nendm\n" + start + "A", "unknown parameter unknown"),
+            ("macro A\nif 1\nendm\n" + start + "A", "unclosed IF block"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                translate(source, "demo.asm")
+
     def test_conditional_assembly(self) -> None:
         source = """
 equ enabled, -1
