@@ -1,51 +1,78 @@
-program     ::= { macro_def | item }
-item        ::= conditional | [ label | instruction | directive | macro_call ] eol
-label       ::= identifier ":"
-eol         ::= [ comment ] newline
-comment     ::= ";" { <любой символ, кроме CR и LF> }
-newline     ::= <LF или CRLF, в том числе подразумеваемый в конце последней строки>
+program        ::= { macro_def | item }
+item           ::= conditional
+                 | [ label | instruction | directive | macro_call ] eol
+label          ::= identifier ":"
+eol            ::= [ comment ] newline
+newline        ::= "\r\n" | "\n"
+comment        ::= ";" { comment_char }
+comment_char   ::= any_char - ( "\r" | "\n" )
 
-directive   ::= "section" ( "text" | "data" )
-              | ( ".org" | "space" ) expression
-              | ( "global" | "extern" ) names
-              | "equ" identifier "," expression
-              | ( "byte" | "word" | "dword" ) expression { "," expression }
-              | "pstr" string
-names       ::= identifier { "," identifier }
-conditional ::= "if" expression eol { item } [ "else" eol { item } ] "endif" eol
-macro_def   ::= "macro" identifier [ names ] eol { template eol } "endm" eol
-template    ::= { parameter | <лексема тела макроса, кроме macro, endm и комментария> }
-parameter   ::= backslash identifier
-macro_call  ::= identifier [ argument { "," argument } ]
-argument    ::= operand | string
+directive      ::= "section" ( "text" | "data" )
+                 | ( ".org" | "space" ) expression
+                 | ( "global" | "extern" ) names
+                 | "equ" identifier "," expression
+                 | ( "byte" | "word" | "dword" ) expression { "," expression }
+                 | "pstr" string
+names          ::= identifier { "," identifier }
 
-instruction ::= ( "HALT" | "RET" )
-              | ( "JMP" | "BEQ" | "BNE" | "BLT" | "BLE" | "BGT" | "BGE"
-                | "BCC" | "BCS" | "BMI" | "BPL" | "BVC" | "BVS" | "CALL" ) expression
-              | "IN" expression "," ( gpr | memory )
-              | "OUT" expression "," ( gpr | memory | expression )
-              | "POLY" ( gpr | memory ) "," poly_source "," poly_source { "," poly_source }
-              | ( "MOV" | "CMP" | "ADD" | "ADC" | "SUB" | "MUL" | "DIV" | "REM" ) operand "," operand
-poly_source ::= gpr | memory | expression
-operand     ::= register | expression | memory
-register    ::= gpr | subregister
-subregister ::= <единая лексема R[0-7]W или R[0-7]L>
-gpr         ::= "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7"
-              | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "RBP" | "RSP"
-memory      ::= [ "BYTE" | "WORD" | "DWORD" ] address
-address     ::= "[" expression "]" | "[" gpr "]" [ "+" ]
-              | "[" gpr ( "+" | "-" ) expression "]" | "-" "[" gpr "]"
-expression  ::= product { ( "+" | "-" ) product }
-product     ::= unary { "*" unary }
-unary       ::= ( "+" | "-" ) unary | integer | character | identifier | "(" expression ")"
+conditional    ::= "if" expression eol { item }
+                   [ "else" eol { item } ]
+                   "endif" eol
 
-identifier  ::= ( letter | "_" ) { letter | digit | "_" }
-integer     ::= digit { digit } | ( "0x" | "0X" ) hex { hex } | ( "0b" | "0B" ) bit { bit }
-character   ::= "'" ( <печатный ASCII, кроме апострофа и обратной косой черты> | escape ) "'"
-string      ::= '"' { <печатный ASCII, кроме двойной кавычки и обратной косой черты> | escape } '"'
-escape      ::= backslash ( "n" | "r" | "t" | "0" | backslash | "'" | '"' | "x" hex hex )
-backslash   ::= <символ U+005C>
-letter      ::= <A–Z или a–z>
-digit       ::= <0–9>
-hex         ::= digit | <A–F или a–f>
-bit         ::= "0" | "1"
+macro_def      ::= "macro" identifier [ names ] eol
+                   { template eol }
+                   "endm" eol
+template       ::= { parameter | template_token }
+parameter      ::= backslash identifier
+template_token ::= ( name_token | "." letter { letter } | integer
+                   | character | string | punctuation ) - ( "macro" | "endm" )
+punctuation    ::= "[" | "]" | "(" | ")" | "," | ":" | "+" | "-" | "*"
+macro_call     ::= identifier [ argument { "," argument } ]
+argument       ::= operand | string
+
+instruction    ::= "HALT" | "RET"
+                 | branch expression
+                 | "IN" expression "," ( gpr | memory )
+                 | "OUT" expression "," ( gpr | memory | expression )
+                 | "POLY" ( gpr | memory ) "," poly_source ","
+                   poly_source { "," poly_source }
+                 | binary_opcode operand "," operand
+branch         ::= "JMP" | "BEQ" | "BNE" | "BLT" | "BLE" | "BGT" | "BGE"
+                 | "BCC" | "BCS" | "BMI" | "BPL" | "BVC" | "BVS" | "CALL"
+binary_opcode  ::= "MOV" | "CMP" | "ADD" | "ADC" | "SUB" | "MUL" | "DIV" | "REM"
+
+poly_source    ::= gpr | memory | expression
+operand        ::= register | expression | memory
+register       ::= gpr | subregister
+subregister    ::= "R" ( "0" .. "7" ) ( "W" | "L" )
+gpr            ::= "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7"
+                 | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "RBP" | "RSP"
+memory         ::= [ "BYTE" | "WORD" | "DWORD" ] address
+address        ::= "[" expression "]"
+                 | "[" gpr "]" [ "+" ]
+                 | "[" gpr ( "+" | "-" ) expression "]"
+                 | "-" "[" gpr "]"
+
+expression     ::= product { ( "+" | "-" ) product }
+product        ::= unary { "*" unary }
+unary          ::= ( "+" | "-" ) unary
+                 | integer | character | identifier | "(" expression ")"
+
+identifier     ::= name_token
+name_token     ::= ( letter | "_" ) { letter | digit | "_" }
+
+integer        ::= digit { digit }
+                 | ( "0x" | "0X" ) hex { hex }
+                 | ( "0b" | "0B" ) bit { bit }
+letter         ::= "A" .. "Z" | "a" .. "z"
+digit          ::= "0" .. "9"
+hex            ::= digit | "A" .. "F" | "a" .. "f"
+bit            ::= "0" | "1"
+
+character      ::= "'" ( character_char | escape ) "'"
+character_char ::= " " .. "&" | "(" .. "[" | "]" .. "~"
+string         ::= '"' { string_char | escape } '"'
+string_char    ::= " " .. "!" | "#" .. "[" | "]" .. "~"
+backslash      ::= "\\"
+escape         ::= backslash ( "n" | "r" | "t" | "0" | backslash
+                             | "'" | '"' | "x" hex hex )
