@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ruff=ruff
+for binary in .venv/Scripts/ruff.exe .venv/bin/ruff; do
+    if [[ -x "$binary" ]]; then
+        ruff=$binary
+        break
+    fi
+done
+
+while IFS= read -r -d '' file; do
+    if git diff --quiet -- "$file"; then
+        "$ruff" format -- "$file"
+        git add -- "$file"
+    elif ! git show ":$file" | "$ruff" format --check --stdin-filename "$file" -; then
+        echo "Partially staged file needs formatting. Format and stage the intended changes: $file" >&2
+        exit 1
+    fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.py' '*.pyi')
